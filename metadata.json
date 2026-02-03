@@ -1,0 +1,7 @@
+{
+  "name": "Voice Buddy",
+  "description": "A personal voice assistant for movies, philosophy, and career guidance in English, Hindi, and Marathi.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}
