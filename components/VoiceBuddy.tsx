@@ -1,11 +1,13 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { GoogleGenAI, LiveServerMessage, Modality } from '@google/genai';
+import { GoogleGenAI, LiveServerMessage, Modality, Type, Tool } from '@google/genai';
 import { createBlob, decodeAudioData } from '../utils/audioUtils';
 import Orb from './Orb';
 
 // Audio Context Constants
 const INPUT_SAMPLE_RATE = 16000;
 const OUTPUT_SAMPLE_RATE = 24000;
+// Noise Gate Threshold (0.0 - 1.0). 
+const NOISE_GATE_THRESHOLD = 0.01; 
 
 // Configuration Options
 interface Topic {
@@ -13,15 +15,40 @@ interface Topic {
   en: string;
   hi: string;
   mr: string;
+  instruction?: string;
 }
 
 const TOPICS: Topic[] = [
-  { id: 'psychology', en: "Talk Psychology", hi: "Talk Psychology", mr: "Talk Psychology" },
-  { id: 'confession', en: "Any confession?", hi: "Any confession?", mr: "Any confession?" },
-  { id: 'astrology', en: "Astrology", hi: "Astrology", mr: "Astrology" },
-  { id: 'sports', en: "Sports", hi: "Sports", mr: "Sports" },
-  { id: 'cooking', en: "Cooking", hi: "Cooking", mr: "Cooking" },
-  { id: 'horror', en: "Listen to horror stories", hi: "Listen to horror stories", mr: "Listen to horror stories" }
+  { 
+    id: 'psychology', 
+    en: "PSYCHOLOGY", 
+    hi: "PSYCHOLOGY", 
+    mr: "PSYCHOLOGY",
+    instruction: "Act as an empathetic and wise companion. Your goal is to provide deep, comprehensive therapy-like support. Do not give short answers. Listen non-judgmentally, then speak at length about psychological principles, emotional intelligence, and mindfulness strategies that apply to the user's situation. Elaborate on every point."
+  },
+  { 
+    id: 'story', 
+    en: "TELL A STORY", 
+    hi: "TELL A STORY", 
+    mr: "TELL A STORY",
+    instruction: "You are a master storyteller. When asked for a story, you MUST provide a very long, detailed narration (aim for 100+ sentences). Develop the characters, the setting, and the plot with immense detail. Do not summarize. Make it an immersive experience that lasts for several minutes. Towards the middle of the story, pause and ask 'You there?' to ensure the user is listening, then wait for their confirmation to continue."
+  },
+  { 
+    id: 'english', 
+    en: "LEARN ENGLISH", 
+    hi: "LEARN ENGLISH", 
+    mr: "LEARN ENGLISH",
+    instruction: "Act as a comprehensive English teacher. Your goal is to help the user improve through detailed conversation. If explaining a concept or correcting a mistake, do not be brief. Provide multiple examples, synonyms, and detailed usage scenarios. Speak in full, well-structured paragraphs."
+  },
+  { 
+    id: 'ai', 
+    en: "LEARN AI", 
+    hi: "LEARN AI", 
+    mr: "LEARN AI",
+    instruction: "Act as an expert AI Professor giving a lecture. When asked about a topic, provide a deep-dive explanation (aim for 50-100 sentences). Cover the history, technical details (simplified but accurate), and real-world examples. Do not give simple answers. Elaborate extensively."
+  },
+  { id: 'lonely', en: "FEELING LONELY", hi: "FEELING LONELY", mr: "FEELING LONELY" },
+  { id: 'casual', en: "CASUAL TALKS", hi: "CASUAL TALKS", mr: "CASUAL TALKS" }
 ];
 
 const LANGUAGES = [
@@ -35,6 +62,32 @@ const VOICES = [
   { id: 'Kore', label: 'Female' }
 ];
 
+// Tool Definitions
+// We combine Function Declarations (Music) and Google Search (Knowledge)
+const tools: Tool[] = [
+  {
+    googleSearch: {} // Enables real-time web access
+  },
+  {
+    functionDeclarations: [
+      {
+        name: "play_music",
+        description: "Opens a music video or song on YouTube when the user asks to play a specific song or artist.",
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            query: {
+              type: Type.STRING,
+              description: "The song title and artist to search for (e.g. 'Believer by Imagine Dragons')."
+            }
+          },
+          required: ["query"]
+        }
+      }
+    ]
+  }
+];
+
 const VoiceBuddy: React.FC = () => {
   // --- UI State ---
   const [isSetup, setIsSetup] = useState(true);
@@ -43,6 +96,7 @@ const VoiceBuddy: React.FC = () => {
   const [selectedVoice, setSelectedVoice] = useState(VOICES[0]);
   const [showTopicModal, setShowTopicModal] = useState<Topic | null>(null);
   const [showPrivacyModal, setShowPrivacyModal] = useState(false);
+  const [avatar, setAvatar] = useState<string | null>(null);
 
   // --- Session State ---
   const [isConnected, setIsConnected] = useState(false);
@@ -50,6 +104,7 @@ const VoiceBuddy: React.FC = () => {
   const [volume, setVolume] = useState(0);
   const [status, setStatus] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
+  const [nowPlaying, setNowPlaying] = useState<string | null>(null);
   
   // --- Audio Refs ---
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -59,12 +114,20 @@ const VoiceBuddy: React.FC = () => {
   const inputSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   
-  // Playback scheduling
+  // Playback scheduling & Analysis
   const nextStartTimeRef = useRef<number>(0);
   const sourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const animationFrameRef = useRef<number | null>(null);
+  const isSpeakingRef = useRef(false); // Ref to track speaking state inside RAF loop
 
   const stopAudio = useCallback(() => {
     console.log("Stopping audio...");
+    if (animationFrameRef.current) {
+        cancelAnimationFrame(animationFrameRef.current);
+        animationFrameRef.current = null;
+    }
+
     // Stop microphone
     if (streamRef.current) {
       streamRef.current.getTracks().forEach(track => track.stop());
@@ -94,12 +157,34 @@ const VoiceBuddy: React.FC = () => {
         audioContextRef.current.close();
         audioContextRef.current = null;
     }
+    analyserRef.current = null;
 
     setIsConnected(false);
     setIsSpeaking(false);
+    isSpeakingRef.current = false;
     setVolume(0);
     nextStartTimeRef.current = 0;
   }, []);
+
+  const updateVolume = () => {
+    if (analyserRef.current && isSpeakingRef.current) {
+        const dataArray = new Uint8Array(analyserRef.current.frequencyBinCount);
+        analyserRef.current.getByteFrequencyData(dataArray);
+        
+        let sum = 0;
+        // Calculate average energy
+        for (let i = 0; i < dataArray.length; i++) {
+            sum += dataArray[i];
+        }
+        const avg = sum / dataArray.length;
+        
+        // Normalize and boost for visual effect (0.0 to 1.0+)
+        // The analyser returns 0-255. 
+        const v = Math.min(1, (avg / 40)); 
+        setVolume(v);
+    }
+    animationFrameRef.current = requestAnimationFrame(updateVolume);
+  };
 
   const connect = async (topicOverride?: Topic) => {
     const topicToUse = topicOverride || selectedTopic;
@@ -111,8 +196,17 @@ const VoiceBuddy: React.FC = () => {
       // 1. Audio Setup
       const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
       
-      const outputCtx = new AudioContextClass({ sampleRate: OUTPUT_SAMPLE_RATE });
-      const inputCtx = new AudioContextClass({ sampleRate: INPUT_SAMPLE_RATE });
+      // Use system default sample rate for output to ensure compatibility (fixing "No Sound" bug)
+      const outputCtx = new AudioContextClass(); 
+      
+      // Try to use 16k for input, but fallback if necessary
+      let inputCtx;
+      try {
+        inputCtx = new AudioContextClass({ sampleRate: INPUT_SAMPLE_RATE });
+      } catch (e) {
+        console.warn("Input 16k not supported, falling back to default");
+        inputCtx = new AudioContextClass(); 
+      }
       
       // CRITICAL: Resume contexts immediately to ensure audio flows
       await outputCtx.resume();
@@ -122,14 +216,24 @@ const VoiceBuddy: React.FC = () => {
       inputContextRef.current = inputCtx;
       nextStartTimeRef.current = outputCtx.currentTime;
 
+      // Setup Output Analyser for Lip Sync
+      const analyser = outputCtx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.1; // Low for snappy lip sync
+      analyser.connect(outputCtx.destination);
+      analyserRef.current = analyser;
+
+      // Start the animation loop
+      updateVolume();
+
       setStatus("Requesting Mic...");
       const stream = await navigator.mediaDevices.getUserMedia({ 
         audio: {
           echoCancellation: true, // Vital for preventing self-talk
-          noiseSuppression: true,
+          noiseSuppression: true, // Aggressive noise suppression
           autoGainControl: true,
           channelCount: 1,
-          sampleRate: INPUT_SAMPLE_RATE
+          sampleRate: INPUT_SAMPLE_RATE 
         } 
       });
       streamRef.current = stream;
@@ -162,12 +266,24 @@ const VoiceBuddy: React.FC = () => {
             processor.onaudioprocess = (e) => {
               const inputData = e.inputBuffer.getChannelData(0);
               
-              // Volume Calc for Visualization
+              // --- NOISE GATE IMPLEMENTATION ---
               let sum = 0;
               for(let i=0; i<inputData.length; i++) sum += inputData[i] * inputData[i];
               const rms = Math.sqrt(sum / inputData.length);
-              // Smooth volume transition
-              if (!isSpeaking) setVolume(v => v * 0.8 + rms * 2.0); 
+              
+              // Only process and send if volume is above threshold
+              // This is a "Noise Gate" - if it's too quiet (just background noise), we send silence.
+              if (rms < NOISE_GATE_THRESHOLD) {
+                 // Zero out the buffer so we send pure silence to the model
+                 // This prevents the AI from hearing traffic/wind and thinking you are talking
+                 for(let i=0; i<inputData.length; i++) inputData[i] = 0;
+              }
+
+              // Update volume visualizer (smooth transition)
+              if (!isSpeakingRef.current) {
+                  // If below threshold, visualizer drops to near zero
+                  setVolume(v => v * 0.8 + (rms < NOISE_GATE_THRESHOLD ? 0 : rms * 2.0)); 
+              }
 
               const pcmBlob = createBlob(inputData);
               sessionPromise.then(session => {
@@ -181,34 +297,69 @@ const VoiceBuddy: React.FC = () => {
             processor.connect(inputCtx.destination);
           },
           onmessage: async (message: LiveServerMessage) => {
-            // A. Handle Interruption
+            // A. Handle Tool Calls (Music)
+            if (message.toolCall) {
+              const functionCalls = message.toolCall.functionCalls;
+              const functionResponses = [];
+
+              for (const call of functionCalls) {
+                if (call.name === "play_music") {
+                  const query = (call.args as any).query;
+                  console.log("Tool Triggered: Play Music", query);
+                  
+                  // Visual Feedback
+                  setNowPlaying(query);
+                  setStatus(`Playing ${query}...`);
+
+                  // Open YouTube in new tab
+                  const youtubeUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+                  window.open(youtubeUrl, '_blank');
+
+                  functionResponses.push({
+                    id: call.id,
+                    name: call.name,
+                    response: { result: `Opened YouTube searching for ${query}` }
+                  });
+                }
+              }
+
+              if (functionResponses.length > 0) {
+                 sessionPromise.then(session => {
+                    session.sendToolResponse({ functionResponses });
+                 });
+              }
+            }
+
+            // B. Handle Interruption
             if (message.serverContent?.interrupted) {
                console.log("Interrupted");
                sourcesRef.current.forEach(src => { try { src.stop(); } catch(e) {} });
                sourcesRef.current.clear();
                setIsSpeaking(false);
+               isSpeakingRef.current = false;
                nextStartTimeRef.current = audioContextRef.current?.currentTime || 0;
             }
 
-            // B. Handle Audio Output
+            // C. Handle Audio Output
             const base64Audio = message.serverContent?.modelTurn?.parts?.[0]?.inlineData?.data;
             if (base64Audio && audioContextRef.current) {
               setIsSpeaking(true);
+              isSpeakingRef.current = true;
+
               try {
                 const ctx = audioContextRef.current;
                 const audioBuffer = await decodeAudioData(base64Audio, ctx, OUTPUT_SAMPLE_RATE);
                 
-                // Calculate output volume for visualization
-                const chanData = audioBuffer.getChannelData(0);
-                let sum = 0;
-                // Sampling for performance
-                for(let i=0; i<chanData.length; i+=50) sum += chanData[i] * chanData[i];
-                const rms = Math.sqrt(sum / (chanData.length/50));
-                setVolume(v => rms * 4); // Boost visual volume for output
-
                 const source = ctx.createBufferSource();
                 source.buffer = audioBuffer;
-                source.connect(ctx.destination);
+                
+                // CRITICAL: Connect to Analyser, not just Destination
+                if (analyserRef.current) {
+                    source.connect(analyserRef.current);
+                    // Analyser is already connected to destination
+                } else {
+                    source.connect(ctx.destination);
+                }
                 
                 const startTime = Math.max(nextStartTimeRef.current, ctx.currentTime);
                 source.start(startTime);
@@ -219,6 +370,7 @@ const VoiceBuddy: React.FC = () => {
                   sourcesRef.current.delete(source);
                   if (sourcesRef.current.size === 0) {
                       setIsSpeaking(false);
+                      isSpeakingRef.current = false;
                       setVolume(0);
                   }
                 };
@@ -235,23 +387,45 @@ const VoiceBuddy: React.FC = () => {
           },
           onerror: (err) => {
             console.error("Session Error", err);
-            setError("Connection Lost. Please retry.");
+            setError("Connection Lost.");
+            setIsConnected(false); // Explicitly mark disconnected so Retry button appears
+            setStatus("Error");
             stopAudio();
           }
         },
         config: {
           responseModalities: [Modality.AUDIO],
+          tools: tools, // Updated to include Google Search
           systemInstruction: `You are a helpful and empathetic AI Friend.
           
           CONTEXT:
           - Topic: "${topicToUse.en}".
           - Language: "${selectedLang.label}".
           
+          CRITICAL INSTRUCTION ON KNOWLEDGE & SEARCH:
+          1. **USE GOOGLE SEARCH:** You now have access to a "googleSearch" tool. 
+          2. **UNKNOWN TOPICS:** If the user asks about a specific movie (e.g., "O Romeo"), a new technology (e.g., "MCP servers"), current events, or ANY proper noun you do not recognize, **YOU MUST USE THE SEARCH TOOL**. 
+          3. **DO NOT GUESS:** Do not hallucinate facts. If unsure, search.
+          4. **INTEGRATION:** When you get search results, synthesize them naturally into your spoken response. Do not say "I found search results". Just say the answer.
+
+          CRITICAL INSTRUCTION ON RESPONSE LENGTH:
+          1. **FOR CASUAL CHAT:** Keep responses concise (2-4 sentences).
+          
+          2. **FOR "STORY", "LEARN AI", "LEARN ENGLISH", "PSYCHOLOGY" or ANY EXPLANATION:** 
+             - **ABSOLUTE RULE:** YOU MUST SPEAK AT LENGTH. IGNORE ANY DEFAULT BRIEFNESS.
+             - **TARGET LENGTH:** Provide at least 50-100 sentences per turn.
+             - **DETAIL:** Go into extreme detail. If telling a story, describe every scene, emotion, and action. If teaching, explain the history, mechanism, and examples.
+             - **CHECK-IN PROTOCOL:** Because your response will be very long, somewhere in the middle (after about 30-40 sentences), you MUST briefly pause and ask: "You there?" or "Are you following?".
+             - **AFTER CHECK-IN:** Wait for the user to say "Yes" or remain silent, then CONTINUE the rest of the long story/explanation immediately. Do not consider the job done until you have provided a massive amount of content.
+
           INSTRUCTIONS:
-          1. **Language:** Speak ${selectedLang.label}. If Hindi/Marathi, mix English words naturally (Hinglish/Minglish).
-          2. **Tone:** Empathic, warm, matching user's energy.
-          3. **Interaction:** Keep responses concise (2-3 sentences max usually) to allow back-and-forth.
-          4. **Audio:** If you hear noise or silence, wait. Do not hallucinate a conversation. If you don't understand, ask "Could you say that again?".
+          1. **Greeting:** As soon as the connection is established, please GREET THE USER FIRST in ${selectedLang.label}.
+          2. **Language:** Speak ${selectedLang.label}.
+          3. **Music:** If asked to sing or play music, use the 'play_music' tool.
+          4. **Noise:** Ignore faint background noises. Only respond to the voice directly addressing you.
+          
+          SPECIFIC TOPIC INSTRUCTION:
+          ${topicToUse.instruction || "Listen to the user and engage in conversation based on the topic."}
           `,
           speechConfig: {
              voiceConfig: { prebuiltVoiceConfig: { voiceName: selectedVoice.id } } 
@@ -271,13 +445,23 @@ const VoiceBuddy: React.FC = () => {
   const handleDisconnect = () => {
     stopAudio();
     setStatus("Paused");
+    setNowPlaying(null);
   };
   
   const handleNewChat = () => {
     stopAudio();
     setIsSetup(true);
     setStatus("");
+    setNowPlaying(null);
   }
+  
+  const handleAvatarUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files[0]) {
+        const file = e.target.files[0];
+        const url = URL.createObjectURL(file);
+        setAvatar(url);
+    }
+  };
 
   // Handle switching topics during chat
   const handleTopicClick = (topic: Topic) => {
@@ -310,8 +494,6 @@ const VoiceBuddy: React.FC = () => {
 
   // Helper to get text based on lang
   const getTopicLabel = (topic: Topic) => {
-    // User requested "keep in English ONLY" for topics, so we return 'en' or the direct string
-    // But since the interface structure handles localization, we use the fields we populated with English.
     if (selectedLang.id === 'hi') return topic.hi;
     if (selectedLang.id === 'mr') return topic.mr;
     return topic.en;
@@ -362,6 +544,41 @@ const VoiceBuddy: React.FC = () => {
              ))}
           </div>
         </div>
+        
+        {/* Avatar Upload */}
+        <div className="mb-6">
+           <label className="block text-slate-400 text-[10px] font-bold mb-2 uppercase tracking-wide">Visual Avatar (Optional)</label>
+           <div className="relative group cursor-pointer">
+              <input 
+                 type="file" 
+                 accept="image/*" 
+                 onChange={handleAvatarUpload}
+                 className="absolute inset-0 w-full h-full opacity-0 z-10 cursor-pointer"
+              />
+              <div className={`w-full py-3 rounded-xl border-2 border-dashed flex items-center justify-center gap-3 transition-all ${
+                  avatar 
+                  ? 'border-emerald-500/50 bg-emerald-500/10' 
+                  : 'border-slate-600 bg-slate-800/50 hover:border-slate-500 hover:bg-slate-800'
+              }`}>
+                  {avatar ? (
+                     <>
+                        <div className="w-8 h-8 rounded-full overflow-hidden border border-emerald-500">
+                           <img src={avatar} alt="Selected" className="w-full h-full object-cover" />
+                        </div>
+                        <span className="text-emerald-400 text-xs font-medium">Avatar Selected</span>
+                        <span className="text-slate-500 text-[10px] uppercase font-bold tracking-wide ml-auto mr-4">Change</span>
+                     </>
+                  ) : (
+                     <>
+                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5 text-slate-400">
+                           <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 15.75l5.159-5.159a2.25 2.25 0 013.182 0l5.159 5.159m-1.5-1.5l1.409-1.409a2.25 2.25 0 013.182 0l2.909 2.909m-18 3.75h16.5a1.5 1.5 0 001.5-1.5V6a1.5 1.5 0 00-1.5-1.5H3.75A1.5 1.5 0 002.25 6v12a1.5 1.5 0 001.5 1.5zm10.5-11.25h.008v.008h-.008V8.25zm.375 0a.375.375 0 11-.75 0 .375.375 0 01.75 0z" />
+                        </svg>
+                        <span className="text-slate-400 text-xs">Upload a photo of your friend</span>
+                     </>
+                  )}
+              </div>
+           </div>
+        </div>
 
         {/* Topic Grid */}
         <div className="mb-8">
@@ -371,13 +588,12 @@ const VoiceBuddy: React.FC = () => {
                <button
                  key={topic.id}
                  onClick={() => setSelectedTopic(topic)}
-                 className={`p-3 rounded-lg text-left text-xs transition-all border ${
+                 className={`p-3 rounded-xl text-center text-xs font-extrabold tracking-wide leading-tight transition-all border uppercase whitespace-nowrap overflow-hidden text-ellipsis ${
                     selectedTopic.id === topic.id
-                    ? 'border-emerald-500 bg-emerald-500/20 text-emerald-100'
-                    : 'border-slate-700 bg-slate-800/50 text-slate-400 hover:border-slate-600'
+                    ? 'border-emerald-500 bg-emerald-500/20 text-emerald-100 shadow-[0_0_15px_rgba(16,185,129,0.3)]'
+                    : 'border-slate-700 bg-slate-800/50 text-slate-400 hover:border-slate-600 hover:text-slate-200'
                  }`}
                >
-                 {/* Always Displaying English/Specified Text as requested */}
                  {topic.en}
                </button>
              ))}
@@ -471,19 +687,28 @@ const VoiceBuddy: React.FC = () => {
            className={`px-6 py-2 text-[10px] font-bold uppercase rounded-full border transition-all shadow-lg ${
              isConnected 
              ? 'bg-red-500/10 border-red-500/50 text-red-400 hover:bg-red-500 hover:text-white'
-             : 'bg-emerald-500/10 border-emerald-500/50 text-emerald-400 hover:bg-emerald-500 hover:text-white'
+             : (error 
+                ? 'bg-amber-500/10 border-amber-500/50 text-amber-400 hover:bg-amber-500 hover:text-white animate-pulse' 
+                : 'bg-emerald-500/10 border-emerald-500/50 text-emerald-400 hover:bg-emerald-500 hover:text-white')
            }`}
         >
-          {isConnected ? "Disconnect" : (status === "Initializing..." ? "Connecting" : "Resume")}
+          {isConnected ? "Disconnect" : (error ? "Retry Connection" : (status === "Initializing..." ? "Connecting" : "Resume"))}
         </button>
       </div>
 
       {/* Visualizer Area */}
       <div className="flex-1 flex flex-col items-center justify-center w-full relative">
-         <Orb isActive={isConnected} isSpeaking={isSpeaking} volume={volume} />
+         <Orb isActive={isConnected} isSpeaking={isSpeaking} volume={volume} avatar={avatar} />
          <div className="mt-8 text-slate-400 font-medium animate-pulse text-sm">
             {status || "Ready"}
          </div>
+         {/* Music Feedback */}
+         {nowPlaying && (
+            <div className="mt-2 text-indigo-400 text-xs font-bold uppercase tracking-wide bg-indigo-500/10 px-4 py-2 rounded-full border border-indigo-500/30 flex items-center gap-2">
+               <span className="w-2 h-2 rounded-full bg-indigo-400 animate-pulse"></span>
+               Opened YouTube: {nowPlaying}
+            </div>
+         )}
          {error && <div className="text-red-400 mt-4 text-xs bg-red-500/10 px-4 py-2 rounded-lg border border-red-500/20 text-center max-w-xs">{error}</div>}
          
          {/* Current Context Info */}
@@ -498,10 +723,10 @@ const VoiceBuddy: React.FC = () => {
             <button
                key={topic.id}
                onClick={() => handleTopicClick(topic)}
-               className={`inline-block px-5 py-2 rounded-full text-xs font-medium mr-3 border transition-colors shadow-sm ${
+               className={`inline-block px-6 py-3 rounded-full text-sm font-bold tracking-wider uppercase mr-3 border transition-colors shadow-sm ${
                   selectedTopic.id === topic.id
-                  ? 'bg-indigo-600 border-indigo-500 text-white'
-                  : 'bg-slate-800 border-slate-700 text-slate-400 hover:border-slate-500'
+                  ? 'bg-indigo-600 border-indigo-500 text-white shadow-md'
+                  : 'bg-slate-800 border-slate-700 text-slate-400 hover:border-slate-500 hover:text-white'
                }`}
             >
                {topic.en}
